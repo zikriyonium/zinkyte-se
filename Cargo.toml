@@ -1,0 +1,16 @@
+[package]
+name = "zinkyte-api"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "zinkyte-api"
+path = "crates/zinkyte-api/src/main.rs"
+
+[dependencies]
+askama = "0.12"
+axum = "0.7"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs", "set-header"] }
+urlencoding = "2"
