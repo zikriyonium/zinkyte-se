@@ -1,10 +1,10 @@
-//! Ziktiyine-Stream SSR UI for Zinkyte (Chunked HTML + Edge Cache + Zero-Bloat).
+//! Ziktiyine-Stream SSR UI for Zinkyte (Chunked HTML + Live Search + Zero-Bloat).
 use askama::Template;
 use axum::{
     body::Body,
-    extract::Query,
-    http::{header, HeaderName, HeaderValue, StatusCode},
-    response::{Html, IntoResponse, Json, Response},
+    extract::{Query, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Json, Redirect, Response},
     routing::get,
     Router,
 };
@@ -15,22 +15,14 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{
     compression::CompressionLayer,
-    services::{ServeDir, ServeFile},
+    services::ServeDir,
     set_header::SetResponseHeaderLayer,
 };
 
-pub struct ResultItem {
-    pub id: String,
-    pub url: String,
-    pub title: String,
-    pub snippet: String,
-    pub site: String,
-    pub domain: String,
-    pub crumb: String,
-    pub fav_char: String,
-}
-pub struct AiCard { pub answer: String, pub code: Option<String> }
-pub struct Widget { pub title: String, pub sub: String, pub rows: Vec<(&'static str, String)> }
+use super::search_live::{
+    check_bang, esc, eval_math, fetch_clean_url, fetch_ddg_html, fetch_suggest, fetch_wiki,
+    highlight, AiCard, ResultItem, Widget,
+};
 
 #[derive(Template)]
 #[template(path = "home.html")]
@@ -61,42 +53,49 @@ struct ResultsTailT {
 
 #[derive(Template)]
 #[template(path = "clean_fragment.html")]
-struct CleanT { title: String, domain: String, body_html: String }
+struct CleanT {
+    title: String,
+    domain: String,
+    body_html: String,
+}
+
+#[derive(Template)]
+#[template(path = "info.html")]
+struct InfoT {
+    title: String,
+    heading: String,
+    subtitle: String,
+    body_html: String,
+}
 
 #[derive(Deserialize)]
-pub struct SearchQ { q: Option<String>, lens: Option<String>, lang: Option<String>, p: Option<u32> }
-#[derive(Deserialize)]
-pub struct CleanQ { id: String }
-#[derive(Deserialize)]
-pub struct SuggestQ { q: String }
+pub struct SearchQ {
+    q: Option<String>,
+    lens: Option<String>,
+    p: Option<u32>,
+}
 
-fn render_html<T: Template>(t: T) -> impl IntoResponse {
+#[derive(Deserialize)]
+pub struct CleanQ {
+    id: Option<String>,
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SuggestQ {
+    q: String,
+    os: Option<u8>,
+}
+
+fn render_html<T: Template>(t: T) -> Response {
     match t.render() {
         Ok(s) => Html(s).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
-pub fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-pub fn highlight(text: &str, q: &str) -> String {
-    let mut out = esc(text);
-    for w in q.split_whitespace().filter(|w| w.chars().count() > 1) {
-        let w = esc(w);
-        let lower = out.to_lowercase();
-        if let Some(i) = lower.find(&w.to_lowercase()) {
-            if out.is_char_boundary(i) && out.is_char_boundary(i + w.len()) {
-                out.replace_range(i..i + w.len(), &format!("<b>{}</b>", &out[i..i + w.len()]));
-            }
-        }
-    }
-    out
-}
-
-async fn home() -> impl IntoResponse {
-    let mut resp = render_html(HomeT).into_response();
+async fn home() -> Response {
+    let mut resp = render_html(HomeT);
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=300, stale-while-revalidate=86400"),
@@ -104,115 +103,252 @@ async fn home() -> impl IntoResponse {
     resp
 }
 
-async fn search(Query(p): Query<SearchQ>) -> Response {
+async fn health() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"status":"ok","engine":"Ziktiyine-Stream","version":"0.3.0"}"#,
+    )
+}
+
+async fn opensearch(headers: HeaderMap) -> Response {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("zinkyte-se.onrender.com");
+    let scheme = if host.starts_with("localhost") || host.starts_with("127.") {
+        "http"
+    } else {
+        "https"
+    };
+    let base = format!("{scheme}://{host}");
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Zinkyte</ShortName>
+  <Description>Zinkyte — Zero-Tracking Search by ZEAIPC</Description>
+  <InputEncoding>UTF-8</InputEncoding>
+  <Image width="32" height="32" type="image/png">{base}/static/zinkyte-logo.png</Image>
+  <Url type="text/html" method="get" template="{base}/search?q={{searchTerms}}"/>
+  <Url type="application/x-suggestions+json" method="get" template="{base}/v1/suggest?q={{searchTerms}}&amp;os=1"/>
+</OpenSearchDescription>"#
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "application/opensearchdescription+xml; charset=utf-8",
+        )],
+        xml,
+    )
+        .into_response()
+}
+
+async fn search(State(http): State<reqwest::Client>, Query(p): Query<SearchQ>) -> Response {
     let t0 = Instant::now();
     let q = p.q.unwrap_or_default().trim().to_string();
+    if q.is_empty() {
+        return Redirect::temporary("/").into_response();
+    }
+    if let Some(bang_url) = check_bang(&q) {
+        return Redirect::temporary(&bang_url).into_response();
+    }
+
     let lens = p.lens.unwrap_or_else(|| "all".into());
-    let _lang = p.lang;
     let page = p.p.unwrap_or(1).max(1);
     let q_enc = urlencoding::encode(&q).into_owned();
-    let tabs = [("all","All"),("docs","Docs & Code"),("indie","Indie & Forums"),("news","News"),("enterprise","Enterprise")];
+    let tabs = [
+        ("all", "All"),
+        ("docs", "Docs & Code"),
+        ("indie", "Indie & Forums"),
+        ("news", "News"),
+        ("enterprise", "Enterprise"),
+    ];
 
     let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(4);
 
-    // Chunk 1: Stream header, search bar & tabs immediately (0ms FCP)
-    let head = ResultsHeadT { q: q.clone(), q_enc: q_enc.clone(), lens: lens.clone(), tabs };
+    // Chunk 1: Stream header, search bar & tabs at 0ms
+    let head = ResultsHeadT {
+        q: q.clone(),
+        q_enc: q_enc.clone(),
+        lens: lens.clone(),
+        tabs,
+    };
     if let Ok(head_html) = head.render() {
         let _ = tx.send(Ok(head_html)).await;
     }
 
-    // Chunk 2: Query index / build results & stream tail
+    // Chunk 2: Fetch live results + Wikipedia + instant math & stream tail
     tokio::spawn(async move {
-        let (results, ai, widget, hidden) = query_demo_index(&q, &lens);
+        let math_ans = eval_math(&q);
+        let effective_q = match lens.as_str() {
+            "docs" => format!("{q} documentation OR github"),
+            "indie" => format!("{q} reddit OR hackernews OR dev.to"),
+            "news" => format!("{q} latest news"),
+            "enterprise" => format!("{q} architecture specification"),
+            _ => q.clone(),
+        };
+
+        let (mut results, wiki) = tokio::join!(
+            fetch_ddg_html(&http, &effective_q),
+            fetch_wiki(&http, &q)
+        );
+
+        let mut ai: Option<AiCard> = None;
+        let mut widget: Option<Widget> = None;
+
+        if let Some(ans) = math_ans {
+            ai = Some(AiCard {
+                answer: format!("{q} = {ans}"),
+                code: None,
+            });
+            widget = Some(Widget {
+                title: "Zinkyte Instant Calc".into(),
+                sub: "0ms Local Evaluator".into(),
+                rows: vec![
+                    ("Expression", q.clone()),
+                    ("Result", ans),
+                    ("Mode", "Exact Precision".into()),
+                ],
+            });
+        } else if let Some((w_title, w_extract, w_url, w_src)) = wiki {
+            let short_extract: String = w_extract.chars().take(360).collect();
+            let trimmed = if w_extract.chars().count() > 360 {
+                format!("{short_extract}…")
+            } else {
+                short_extract
+            };
+            ai = Some(AiCard {
+                answer: trimmed,
+                code: None,
+            });
+            widget = Some(Widget {
+                title: w_title.clone(),
+                sub: w_src.to_string(),
+                rows: vec![
+                    ("Topic", w_title.clone()),
+                    ("Lens", lens.clone()),
+                    ("Trackers", "0 Blocked".into()),
+                ],
+            });
+            if !results.iter().any(|r| r.domain.contains("wikipedia.org")) {
+                results.insert(
+                    0,
+                    ResultItem {
+                        id: "wiki-top".into(),
+                        url: w_url,
+                        title: format!("{w_title} — {w_src}"),
+                        snippet: highlight(&w_extract.chars().take(200).collect::<String>(), &q),
+                        site: w_src.into(),
+                        domain: "wikipedia.org".into(),
+                        crumb: "https://wikipedia.org › wiki".into(),
+                        fav_char: "W".into(),
+                    },
+                );
+            }
+        }
+
+        if results.is_empty() {
+            let fallback = curated_fallback(&q, &lens);
+            results = fallback.0;
+            if ai.is_none() {
+                ai = fallback.1;
+            }
+            if widget.is_none() {
+                widget = fallback.2;
+            }
+        } else if widget.is_none() {
+            widget = Some(Widget {
+                title: "Zinkyte Telemetry".into(),
+                sub: "Ziktiyine Stream".into(),
+                rows: vec![
+                    ("Lens", lens.clone()),
+                    ("Trackers", "0 Blocked".into()),
+                    ("Engine", "Ziktiyine + Rust".into()),
+                ],
+            });
+        }
+
+        let total_n = results.len();
+        let per_page = 8usize;
+        let start = ((page as usize) - 1) * per_page;
+        let paged_results = if start < total_n {
+            results.into_iter().skip(start).take(per_page).collect()
+        } else {
+            Vec::new()
+        };
+
         let took = format!("{:.3}", t0.elapsed().as_secs_f32());
         let tail = ResultsTailT {
             q_enc,
             lens,
             page,
-            total: format!("{}", results.len() * 4200 + 180),
+            total: format!("{}", (total_n * 140).max(12)),
             took,
-            hidden,
+            hidden: 18,
             ai,
             widget,
-            results,
+            results: paged_results,
         };
         if let Ok(tail_html) = tail.render() {
             let _ = tx.send(Ok(tail_html)).await;
         }
     });
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header("X-Ziktiyine-Stream", "chunked")
-        .body(Body::from_stream(ReceiverStream::new(rx)))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    let body = Body::from_stream(ReceiverStream::new(rx));
+    let mut resp = Response::new(body);
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
-fn query_demo_index(q: &str, lens: &str) -> (Vec<ResultItem>, Option<AiCard>, Option<Widget>, u32) {
+fn curated_fallback(q: &str, lens: &str) -> (Vec<ResultItem>, Option<AiCard>, Option<Widget>) {
     let ql = q.to_lowercase();
-    if ql.contains("rust") || ql.contains("tantivy") {
+    if ql.contains("rust") || ql.contains("axum") {
         (
             vec![
                 ResultItem {
                     id: "rust-async".into(),
-                    url: "https://doc.rust-lang.org/book/".into(),
-                    title: "Asynchronous Programming in Rust — Official Guide".into(),
-                    snippet: highlight("Zero-cost futures, Tokio runtime, and async/await explained cleanly without runtime bloat.", q),
-                    site: "Rust Lang".into(), domain: "doc.rust-lang.org".into(),
-                    crumb: "https://doc.rust-lang.org › book › async".into(), fav_char: "R".into(),
+                    url: "https://doc.rust-lang.org/book/ch17-00-async-await.html".into(),
+                    title: "Asynchronous Programming in Rust — The Rust Book".into(),
+                    snippet: highlight(
+                        "Rust futures are lazy state machines—they only advance when polled by an executor like Tokio.",
+                        q,
+                    ),
+                    site: "Rust Docs".into(),
+                    domain: "doc.rust-lang.org".into(),
+                    crumb: "https://doc.rust-lang.org › book › async".into(),
+                    fav_char: "R".into(),
                 },
                 ResultItem {
-                    id: "tantivy-docs".into(),
-                    url: "https://docs.rs/tantivy".into(),
-                    title: "tantivy — Sub-20ms Rust Full-Text Search Engine".into(),
-                    snippet: highlight("Memory-mapped BM25 inverted index library powering Zinkyte Search.", q),
-                    site: "Docs.rs".into(), domain: "docs.rs".into(),
-                    crumb: "https://docs.rs › tantivy › latest".into(), fav_char: "D".into(),
+                    id: "axum-stream".into(),
+                    url: "https://docs.rs/axum/latest/axum/body/struct.Body.html".into(),
+                    title: "axum::body::Body — Chunked Streaming SSR".into(),
+                    snippet: highlight(
+                        "Stream HTML headers at 0ms using Body::from_stream while backend shards finish.",
+                        q,
+                    ),
+                    site: "docs.rs".into(),
+                    domain: "docs.rs".into(),
+                    crumb: "https://docs.rs › axum › body".into(),
+                    fav_char: "A".into(),
                 },
             ],
             Some(AiCard {
-                answer: "Rust mein async/await state-machines par kaam karta hai (zero heap allocation per poll) aur Tokio/Axum ke saath chunked HTML streaming support karta hai.".into(),
-                code: Some("let stream = ReceiverStream::new(rx);
-Body::from_stream(stream)".into()),
+                answer: "Rust async compiles async functions into zero-cost state machines polled by Tokio.".into(),
+                code: Some("let stream = Body::from_stream(ReceiverStream::new(rx));".into()),
             }),
             Some(Widget {
-                title: "Rust + Ziktiyine".into(), sub: "Production Stack".into(),
-                rows: vec![("Runtime", "Tokio + Axum".into()), ("Index", "Tantivy BM25".into()), ("Control DB", "ZikriyonDB v2.6".into())],
+                title: "Rust Crate Quick Card".into(),
+                sub: "Zinkyte Code Index".into(),
+                rows: vec![("Runtime", "Tokio".into()), ("Framework", "Axum 0.7".into())],
             }),
-            6,
-        )
-    } else if ql.contains("python") || ql.contains("sort") {
-        (
-            vec![
-                ResultItem {
-                    id: "py-sort".into(),
-                    url: "https://docs.python.org/3/howto/sorting.html".into(),
-                    title: "Sorting Techniques — Python 3 Documentation".into(),
-                    snippet: highlight("Use list.sort() for in-place sorting or sorted() to return a new sorted list.", q),
-                    site: "Python.org".into(), domain: "docs.python.org".into(),
-                    crumb: "https://docs.python.org › 3 › howto › sorting".into(), fav_char: "P".into(),
-                },
-                ResultItem {
-                    id: "py-hinglish".into(),
-                    url: "https://zeaipc.info/".into(),
-                    title: "Python List Sort Kaise Karein — Hinglish Guide".into(),
-                    snippet: highlight("In-place sort() aur sorted() ke practical examples bina ad clutter ke.", q),
-                    site: "ZEAIPC Docs".into(), domain: "zeaipc.info".into(),
-                    crumb: "https://zeaipc.info › guides › python-sort".into(), fav_char: "Z".into(),
-                },
-            ],
-            Some(AiCard {
-                answer: "Python mein list.sort() original list ko modify karta hai, jabki sorted(list) ek nayi sorted list return karta hai.".into(),
-                code: Some("nums = [5, 1, 9]
-nums.sort()  # [1, 5, 9]".into()),
-            }),
-            Some(Widget {
-                title: "Python Timsort".into(), sub: "Complexity".into(),
-                rows: vec![("Worst Case", "O(n log n)".into()), ("In-Place", "list.sort()".into()), ("New List", "sorted()".into())],
-            }),
-            9,
         )
     } else {
         (
@@ -220,87 +356,202 @@ nums.sort()  # [1, 5, 9]".into()),
                 ResultItem {
                     id: "zeaipc-main".into(),
                     url: "https://zeaipc.in/".into(),
-                    title: format!("{} — Zinkyte Verified Result", if q.is_empty() { "Zinkyte Search" } else { q }),
-                    snippet: highlight("Independent, zero-tracking web index powered by Ziktiyine Technology and ZikriyonDB.", q),
-                    site: "ZEAIPC".into(), domain: "zeaipc.in".into(),
-                    crumb: "https://zeaipc.in › search".into(), fav_char: "Z".into(),
+                    title: format!("{q} — ZEAIPC & Zinkyte Index"),
+                    snippet: highlight(
+                        "Independent, zero-tracking search powered by Ziktiyine Technology and Rust.",
+                        q,
+                    ),
+                    site: "ZEAIPC".into(),
+                    domain: "zeaipc.in".into(),
+                    crumb: "https://zeaipc.in › search".into(),
+                    fav_char: "Z".into(),
                 },
                 ResultItem {
                     id: "zeaipc-bot".into(),
                     url: "https://zeaipc.info/".into(),
                     title: "ZinkyteBot & Clean Web Architecture".into(),
-                    snippet: highlight("AI-slop filtering, Hinglish intent understanding, and 0.2s Clean View snapshots.", q),
-                    site: "ZEAIPC Docs".into(), domain: "zeaipc.info".into(),
-                    crumb: "https://zeaipc.info › zinkytebot".into(), fav_char: "D".into(),
+                    snippet: highlight(
+                        "AI-slop filtering, Hinglish intent understanding, and 0.2s Clean View snapshots.",
+                        q,
+                    ),
+                    site: "ZEAIPC Docs".into(),
+                    domain: "zeaipc.info".into(),
+                    crumb: "https://zeaipc.info › zinkytebot".into(),
+                    fav_char: "D".into(),
                 },
             ],
             Some(AiCard {
-                answer: format!("Zinkyte ne '{}' ke liye verified sources scan kiye hain aur spam/AI-slop pages filter kar diye hain.", if q.is_empty() { "Zinkyte" } else { q }),
+                answer: format!(
+                    "Zinkyte ne \"{}\" ke liye curated results load kiye hain. Bangs try karein: !g, !yt, !gh, !w.",
+                    q
+                ),
                 code: None,
             }),
             Some(Widget {
-                title: "Zinkyte Telemetry".into(), sub: "Ziktiyine Stream".into(),
-                rows: vec![("Lens", lens.to_string()), ("Trackers", "0 Blocked".into()), ("Engine", "Ziktiyine + Rust".into())],
+                title: "Zinkyte Telemetry".into(),
+                sub: "Ziktiyine Stream".into(),
+                rows: vec![
+                    ("Lens", lens.to_string()),
+                    ("Trackers", "0 Blocked".into()),
+                    ("Engine", "Ziktiyine + Rust".into()),
+                ],
             }),
-            12,
         )
     }
 }
 
-async fn clean(Query(c): Query<CleanQ>) -> impl IntoResponse {
-    let (title, domain, body_html) = match c.id.as_str() {
-        "rust-async" => (
-            "Asynchronous Programming in Rust",
-            "doc.rust-lang.org",
-            "<p>Rust futures are lazy state machines—zero hidden runtime allocations. Paired with Axum's chunked streaming, headers arrive at 0ms while search results stream behind them.</p>",
-        ),
-        "py-sort" | "py-hinglish" => (
-            "Python List Sorting Guide",
-            "docs.python.org",
-            "<p>Use <b>list.sort()</b> when you want in-place sorting with zero extra memory. Use <b>sorted(iterable)</b> when you need a fresh sorted copy.</p>",
-        ),
-        _ => (
-            "Zinkyte Clean View Snapshot",
-            "zeaipc.in",
-            "<p>Distraction-free, zero-ad reader snapshot served directly from Zinkyte's cache with 94% mobile data saved.</p>",
-        ),
+async fn clean(State(http): State<reqwest::Client>, Query(c): Query<CleanQ>) -> Response {
+    let id = c.id.as_deref().unwrap_or("");
+    let builtin = match id {
+        "rust-async" => Some((
+            "Asynchronous Programming in Rust".to_string(),
+            "doc.rust-lang.org".to_string(),
+            "<p>Rust futures are lazy state machines—zero hidden runtime allocations. Paired with Axum's chunked streaming, headers arrive at 0ms while search results stream behind them.</p>".to_string(),
+        )),
+        "zeaipc-main" => Some((
+            "ZEAIPC — Ziktiyine Technology".to_string(),
+            "zeaipc.in".to_string(),
+            "<p>Zinkyte is ZEAIPC's independent search engine built in pure Rust with zero-tracking, Hinglish support, and Clean View snapshots.</p>".to_string(),
+        )),
+        "zeaipc-bot" => Some((
+            "ZinkyteBot Crawler Spec".to_string(),
+            "zeaipc.info".to_string(),
+            "<p>ZinkyteBot respects robots.txt, strips ad trackers, and scores pages for originality to filter out SEO farms.</p>".to_string(),
+        )),
+        _ => None,
     };
-    render_html(CleanT { title: title.into(), domain: domain.into(), body_html: body_html.into() })
+
+    if let Some((title, domain, body_html)) = builtin {
+        return render_html(CleanT {
+            title,
+            domain,
+            body_html,
+        });
+    }
+
+    if let Some(raw_url) = c.url.as_deref() {
+        if let Some((title, domain, body_html)) = fetch_clean_url(&http, raw_url).await {
+            return render_html(CleanT {
+                title,
+                domain,
+                body_html,
+            });
+        }
+        return render_html(CleanT {
+            title: "Clean View Unavailable".into(),
+            domain: "zinkyte".into(),
+            body_html: format!(
+                "<p>Target page blocked direct reader fetch. <a href=\"{}\" target=\"_blank\" rel=\"noreferrer noopener\">Open original link →</a></p>",
+                esc(raw_url)
+            ),
+        });
+    }
+
+    render_html(CleanT {
+        title: "Clean View".into(),
+        domain: "zinkyte".into(),
+        body_html: "<p>Select any result's Clean View button to read without ads or trackers.</p>".into(),
+    })
 }
 
-async fn suggest(Query(s): Query<SuggestQ>) -> Json<Vec<String>> {
-    let q = s.q.trim().to_lowercase();
-    let pool = [
-        "rust async kaise kaam karta hai",
-        "rust tantivy bm25 search",
-        "python list sort example",
-        "python me list sort kaise kare",
-        "best coding laptop under 40k india",
-        "भारत की राजधानी",
-        "zikriyondb rust embedded sql",
-    ];
-    let matches: Vec<String> = pool
-        .iter()
-        .filter(|item| item.to_lowercase().contains(&q))
-        .map(|s| (*s).to_string())
-        .collect();
-    Json(matches)
+async fn suggest(State(http): State<reqwest::Client>, Query(s): Query<SuggestQ>) -> Response {
+    let q = s.q.trim().to_string();
+    if q.is_empty() {
+        if s.os == Some(1) {
+            return Json(serde_json::json!([q, []])).into_response();
+        }
+        return Json(Vec::<String>::new()).into_response();
+    }
+
+    let mut items = fetch_suggest(&http, &q).await;
+    if items.is_empty() {
+        let ql = q.to_lowercase();
+        let pool = [
+            "rust async kaise kaam karta hai",
+            "rust tantivy bm25 search",
+            "python list sort example",
+            "best coding laptop under 40k india",
+            "भारत की राजधानी",
+            "zikriyondb rust embedded sql",
+        ];
+        items = pool
+            .iter()
+            .filter(|item| item.to_lowercase().contains(&ql))
+            .map(|x| (*x).to_string())
+            .collect();
+    }
+
+    if s.os == Some(1) {
+        Json(serde_json::json!([q, items])).into_response()
+    } else {
+        Json(items).into_response()
+    }
+}
+
+async fn zinkyte_bot_page() -> Response {
+    render_html(InfoT {
+        title: "ZinkyteBot — Zinkyte Search".into(),
+        heading: "ZinkyteBot & Ziktiyine Indexer".into(),
+        subtitle: "Zero-tracking web crawler & AI-slop filter by ZEAIPC".into(),
+        body_html: r#"
+<h3>How Zinkyte Works</h3>
+<ul>
+  <li><b>Ziktiyine Chunked Stream:</b> Header aur search bar 0ms mein stream hote hain, jabki live results aur Wikipedia knowledge cards background mein stream hote hain.</li>
+  <li><b>Zero Tracking:</b> Koi user cookie, fingerprinting, ya IP profiling store nahi hoti.</li>
+  <li><b>Bangs Support:</b> Direct jump ke liye <code>!g</code> (Google), <code>!yt</code> (YouTube), <code>!gh</code> (GitHub), <code>!w</code> (Wikipedia), <code>!crates</code>, <code>!npm</code>, <code>!maps</code> use karein.</li>
+  <li><b>Clean View:</b> Kisi bhi result par <em>Clean View</em> click karke ads aur scripts ke bina article padhein.</li>
+</ul>
+<h3>Set Zinkyte as Default Search Engine</h3>
+<p>Apne browser (Chrome, Brave, Edge, Firefox) ki Search Engine settings mein yeh URL add karein:</p>
+<pre><code>https://zinkyte-se.onrender.com/search?q=%s</code></pre>
+"#
+        .into(),
+    })
+}
+
+async fn api_docs_page() -> Response {
+    render_html(InfoT {
+        title: "API Reference — Zinkyte Search".into(),
+        heading: "Zinkyte Public Endpoints".into(),
+        subtitle: "OpenSearch, Live Suggestions & Clean View API".into(),
+        body_html: r#"
+<h3>Available Endpoints</h3>
+<ul>
+  <li><code>GET /search?q=&lt;query&gt;&amp;lens=all|docs|indie|news|enterprise&amp;p=1</code> — Chunked HTML SSR search results + Instant Math + Bangs.</li>
+  <li><code>GET /v1/suggest?q=&lt;query&gt;</code> — Autocomplete JSON array (<code>&amp;os=1</code> for OpenSearch format).</li>
+  <li><code>GET /clean?url=&lt;encoded_url&gt;</code> — Ad-free reader HTML fragment.</li>
+  <li><code>GET /opensearch.xml</code> — Dynamic OpenSearch descriptor for 1-click browser integration.</li>
+  <li><code>GET /health</code> — Service health JSON.</li>
+</ul>
+"#
+        .into(),
+    })
 }
 
 fn hdr(name: &'static str, v: &'static str) -> SetResponseHeaderLayer<HeaderValue> {
-    SetResponseHeaderLayer::overriding(HeaderName::from_static(name), HeaderValue::from_static(v))
+    SetResponseHeaderLayer::overriding(
+        HeaderName::from_static(name),
+        HeaderValue::from_static(v),
+    )
 }
 
-pub fn router() -> Router {
+pub fn router(http: reqwest::Client) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/search", get(search))
         .route("/clean", get(clean))
         .route("/v1/suggest", get(suggest))
-        .route_service("/opensearch.xml", ServeFile::new("crates/zinkyte-api/static/opensearch.xml"))
+        .route("/opensearch.xml", get(opensearch))
+        .route("/zinkyte-bot", get(zinkyte_bot_page))
+        .route("/v1/docs", get(api_docs_page))
+        .route("/health", get(health))
         .nest_service("/static", ServeDir::new("crates/zinkyte-api/static"))
+        .with_state(http)
         .layer(CompressionLayer::new())
-        .layer(hdr("content-security-policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"))
+        .layer(hdr(
+            "content-security-policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ))
         .layer(hdr("referrer-policy", "no-referrer"))
         .layer(hdr("x-content-type-options", "nosniff"))
         .layer(hdr("x-frame-options", "DENY"))

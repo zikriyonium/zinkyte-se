@@ -1,34 +1,43 @@
 {% extends "base.html" %}
 {% block title %}Zinkyte — Search{% endblock %}
 {% block head %}<style>
-nav{position:absolute;top:0;right:0;display:flex;gap:18px;padding:16px 22px;color:var(--mut)}
+.wrap{min-height:100vh;display:flex;flex-direction:column}
+nav{display:flex;justify-content:flex-end;align-items:center;gap:18px;padding:16px 22px;color:var(--mut);font-size:13px}
 nav a:hover,nav button:hover{color:var(--fg)}
-main{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0 16px 14vh}
-.brand{display:flex;align-items:center;gap:12px;margin-bottom:26px}
-.brand img{width:min(280px,72vw);height:auto;display:block}
-.brand span{font-size:46px;font-weight:600;letter-spacing:-1.5px}
+main{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px 16px 10vh}
+.brand{display:flex;align-items:center;justify-content:center;margin-bottom:24px}
+.brand img{width:min(270px,70vw);height:auto;display:block}
 form{width:100%;max-width:584px}
-.btns{display:flex;gap:10px;justify-content:center;margin-top:24px}
-.btns button{background:var(--bg2);border:1px solid var(--bg2);border-radius:6px;padding:8px 16px}
-.btns button:hover{border-color:var(--line)}
-.demo{margin-top:20px;display:flex;gap:14px;flex-wrap:wrap;justify-content:center;color:var(--link)}
+.clr{color:var(--mut);font-size:20px;line-height:1;padding:0 4px}
+.clr[hidden]{display:none}
+.btns{display:flex;gap:10px;justify-content:center;margin-top:22px;flex-wrap:wrap}
+.btns button{background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:8px 16px;font-size:13px}
+.btns button:hover{border-color:var(--mut)}
+.bangs{margin-top:18px;display:flex;gap:8px;flex-wrap:wrap;justify-content:center;align-items:center;font-size:12px;color:var(--mut)}
+.bangs code{background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:2px 7px;color:var(--fg);cursor:pointer}
+.demo{margin-top:14px;display:flex;gap:14px;flex-wrap:wrap;justify-content:center;color:var(--link);font-size:13px}
 .demo a:hover{text-decoration:underline}
-footer{position:fixed;bottom:0;left:0;right:0;padding:12px;text-align:center;font-size:12px;color:var(--mut);background:var(--bg2)}
+footer{padding:12px 16px;text-align:center;font-size:12px;color:var(--mut);background:var(--bg2);border-top:1px solid var(--line)}
+@media (max-width:640px){.kbd{display:none}nav{padding:12px 16px}}
 </style>{% endblock %}
 {% block body %}
+<div class="wrap">
 <nav><a href="/zinkyte-bot">ZinkyteBot</a><a href="/v1/docs">API</a><button id="theme" type="button">Theme</button></nav>
 <main>
 <div class="brand"><img src="/static/zinkyte-wordmark.png" alt="Zinkyte"></div>
 <form action="/search" method="get" role="search">
 <div class="sb">
 <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-<input id="q" name="q" autocomplete="off" autofocus placeholder="Search English, Hinglish, or हिंदी..." aria-label="Search">
+<input id="q" name="q" autocomplete="off" autofocus placeholder="Search anything, or try !g, !yt, !gh, 25*48..." aria-label="Search">
+<button type="button" id="clear" class="clr" hidden aria-label="Clear">×</button>
 <span class="kbd">/</span>
 <ul class="dd" id="dd" hidden></ul>
 </div>
 <div class="btns"><button type="submit">Zinkyte Search</button><button type="submit" name="lens" value="docs">Clean Web Docs</button></div>
 </form>
-<div class="demo"><a href="/search?q=rust+async+kaise+kaam+karta+hai">rust async kaise kaam karta hai</a><a href="/search?q=python+list+sort+example">python list sort example</a><a href="/search?q=भारत+की+राजधानी">भारत की राजधानी</a></div>
+<div class="bangs">Bangs: <code data-bang="!g ">!g</code> <code data-bang="!yt ">!yt</code> <code data-bang="!gh ">!gh</code> <code data-bang="!w ">!w</code> <code data-bang="!crates ">!crates</code></div>
+<div class="demo"><a href="/search?q=rust+async+kaise+kaam+karta+hai">rust async</a><a href="/search?q=varanasi+history">varanasi history</a><a href="/search?q=भारत+की+राजधानी">भारत की राजधानी</a></div>
 </main>
 <footer>ZEAIPC · Powered by Ziktiyine Technology · Zero Tracking · zeaipc.in</footer>
+</div>
 {% endblock %}

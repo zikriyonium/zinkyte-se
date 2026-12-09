@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block head %}<style>
+.info-wrap{max-width:760px;margin:0 auto;padding:28px 20px 60px}
+.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:28px}
+.top a{display:flex;align-items:center;gap:10px;font-weight:600;font-size:16px}
+.top img{width:28px;height:28px;object-fit:contain}
+h1{margin:0 0 6px;font-size:26px}
+.sub{color:var(--mut);margin:0 0 22px}
+.card{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:20px;line-height:1.65}
+.card pre{background:var(--bg);border:1px solid var(--line);padding:12px;border-radius:8px;overflow-x:auto}
+.card code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
+</style>{% endblock %}
+{% block body %}
+<div class="info-wrap">
+<div class="top">
+<a href="/"><img src="/static/zinkyte-logo.png" alt="Zinkyte"><span>Zinkyte Search</span></a>
+<button type="button" id="theme" class="chip">Theme</button>
+</div>
+<h1>{{ heading }}</h1>
+<p class="sub">{{ subtitle }}</p>
+<div class="card">{{ body_html|safe }}</div>
+</div>
+{% endblock %}
