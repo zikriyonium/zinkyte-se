@@ -235,7 +235,7 @@ nums.sort()  # [1, 5, 9]".into()),
                 },
             ],
             Some(AiCard {
-                answer: format!("Zinkyte ne "{}" ke liye verified sources scan kiye hain aur spam/AI-slop pages filter kar diye hain.", if q.is_empty() { "Zinkyte" } else { q }),
+                answer: format!("Zinkyte ne '{}' ke liye verified sources scan kiye hain aur spam/AI-slop pages filter kar diye hain.", if q.is_empty() { "Zinkyte" } else { q }),
                 code: None,
             }),
             Some(Widget {
