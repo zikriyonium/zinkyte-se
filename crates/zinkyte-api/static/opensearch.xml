@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+<ShortName>Zinkyte</ShortName>
+<Description>Zinkyte — zero-tracking search</Description>
+<InputEncoding>UTF-8</InputEncoding>
+<Image width="32" height="32" type="image/svg+xml">https://zinkyte.zeaipc.in/static/zinkyte-logo.svg</Image>
+<Url type="text/html" method="get" template="https://zinkyte.zeaipc.in/search?q={searchTerms}"/>
+<Url type="application/x-suggestions+json" method="get" template="https://zinkyte.zeaipc.in/v1/suggest?q={searchTerms}&amp;os=1"/>
+</OpenSearchDescription>

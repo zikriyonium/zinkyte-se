@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'">
+<meta name="referrer" content="no-referrer">
+<title>{% block title %}Zinkyte{% endblock %}</title>
+<link rel="icon" href="/static/zinkyte-logo.png" type="image/png">
+<link rel="search" type="application/opensearchdescription+xml" title="Zinkyte" href="/opensearch.xml">
+<script src="/static/app.js"></script>
+<style>
+:root{--bg:#fff;--bg2:#f8f9fa;--fg:#202124;--mut:#70757a;--link:#1a0dab;--line:#dfe1e5;--ok:#188038}
+:root[data-theme=dark]{--bg:#141518;--bg2:#1e2025;--fg:#e8eaed;--mut:#9aa0a6;--link:#8ab4f8;--line:#2f3238;--ok:#81c995}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Devanagari",sans-serif}
+a{color:inherit;text-decoration:none}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--link);outline-offset:2px}
+.sb{display:flex;align-items:center;gap:10px;background:var(--bg);border:1px solid var(--line);border-radius:24px;padding:0 16px;height:46px;position:relative}
+.sb:focus-within{box-shadow:0 1px 6px rgba(32,33,36,.28)}
+.sb input{flex:1;min-width:0;height:100%;border:0;outline:0;background:none;color:var(--fg);font-size:16px}
+.sb svg{width:18px;height:18px;fill:none;stroke:var(--mut);stroke-width:2;flex:none}
+.kbd{border:1px solid var(--line);border-radius:4px;padding:0 6px;color:var(--mut);font-size:12px}
+.dd{position:absolute;left:0;right:0;top:50px;background:var(--bg);border:1px solid var(--line);border-radius:16px;padding:6px 0;z-index:30;box-shadow:0 4px 12px rgba(0,0,0,.15)}
+.dd[hidden]{display:none}
+.dd li{list-style:none;padding:7px 18px;cursor:pointer}
+.dd li.on,.dd li:hover{background:var(--bg2)}
+.dd{margin:0}
+.chip{border:1px solid var(--line);border-radius:14px;padding:2px 10px;font-size:12px;color:var(--mut)}
+.chip.on{color:var(--ok)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+{% block head %}{% endblock %}
+</head>
+<body>{% block body %}{% endblock %}</body>
+</html>
