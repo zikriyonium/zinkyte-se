@@ -1,6 +1,6 @@
 [package]
 name = "zinkyte-api"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [[bin]]
@@ -12,5 +12,6 @@ askama = "0.12"
 axum = "0.7"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["fs", "set-header"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.6", features = ["fs", "set-header", "compression-gzip"] }
 urlencoding = "2"

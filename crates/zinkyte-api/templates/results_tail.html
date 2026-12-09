@@ -1,0 +1,22 @@
+<div class="strip">About {{ total }} results ({{ took }}s) · <b>🛡 {{ hidden }} AI-slop &amp; SEO farms hidden</b> · Ziktiyine Stream</div>
+<div class="grid">
+<main>
+{% if let Some(ai) = ai %}<section class="ai" id="ai-card"><strong>Tanzeel AI</strong><p>{{ ai.answer }}</p>{% if let Some(code) = ai.code %}<pre><code>{{ code }}</code></pre>{% endif %}</section>{% endif %}
+{% for r in results %}
+<article class="res">
+<div class="site"><div class="fav">{{ r.fav_char }}</div><div>{{ r.site }}<small>{{ r.crumb }}</small></div></div>
+<h3><a href="{{ r.url }}" rel="noreferrer noopener">{{ r.title }}</a></h3>
+<p>{{ r.snippet|safe }}</p>
+<div class="act"><span class="z">● Zero AI-Slop</span><button type="button" data-clean="{{ r.id }}">Clean View (0.2s)</button><button type="button" data-block="{{ r.domain }}">Block domain</button></div>
+</article>
+{% endfor %}
+<div class="pager">{% if page > 1 %}<a href="/search?q={{ q_enc }}&lens={{ lens }}&p={{ page - 1 }}">Previous</a>{% endif %}<a href="/search?q={{ q_enc }}&lens={{ lens }}&p={{ page + 1 }}">Next</a></div>
+</main>
+<aside>{% if let Some(w) = widget %}<div class="panel"><strong>{{ w.title }}</strong><p style="color:var(--mut);font-size:12px;margin:4px 0 10px">{{ w.sub }}</p>{% for row in w.rows %}<div class="kv"><span>{{ row.0 }}</span><b>{{ row.1 }}</b></div>{% endfor %}</div>{% endif %}</aside>
+</div>
+<div id="drawer" hidden role="dialog" aria-label="Clean View">
+<div class="bar"><span>94% Data Saved · 0 Trackers</span><button type="button" id="dclose" aria-label="Close">Esc ×</button></div>
+<div id="dbody"></div>
+</div>
+</body>
+</html>

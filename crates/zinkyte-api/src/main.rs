@@ -14,7 +14,7 @@ async fn main() {
         .await
         .expect("failed to bind port");
 
-    println!("Zinkyte listening on http://{addr}");
+    println!("Zinkyte (Ziktiyine Stream) listening on http://{addr}");
     axum::serve(listener, routes::ui::router())
         .await
         .expect("server error");
