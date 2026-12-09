@@ -519,3 +519,87 @@ pub async fn fetch_clean_url(
     let (domain, _, _) = extract_domain_and_crumb(raw_url);
     Some((title, domain, body))
 }
+
+
+pub async fn fetch_wiki_list(http: &reqwest::Client, q: &str) -> Vec<ResultItem> {
+    let is_hi = q.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c));
+    let lang = if is_hi { "hi" } else { "en" };
+    let search_url = format!(
+        "https://{lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit=5&format=json&utf8=1",
+        urlencoding::encode(q)
+    );
+    let Ok(resp) = http.get(&search_url).send().await else {
+        return Vec::new();
+    };
+    let Ok(json) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(items) = json["query"]["search"].as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let title = item["title"].as_str()?.to_string();
+            let raw_snip = item["snippet"].as_str().unwrap_or("");
+            let clean_snip = strip_tags(raw_snip);
+            let slug = urlencoding::encode(&title.replace(' ', "_")).into_owned();
+            let page_url = format!("https://{lang}.wikipedia.org/wiki/{slug}");
+            Some(ResultItem {
+                id: format!("wiki-{}", idx + 1),
+                url: page_url,
+                title: format!("{title} — Wikipedia"),
+                snippet: highlight(&clean_snip, q),
+                site: if is_hi { "Wikipedia (हिन्दी)" } else { "Wikipedia" }.into(),
+                domain: format!("{lang}.wikipedia.org"),
+                crumb: format!("https://{lang}.wikipedia.org › wiki"),
+                fav_char: "W".into(),
+            })
+        })
+        .collect()
+}
+
+pub async fn fetch_hn_algolia(http: &reqwest::Client, q: &str) -> Vec<ResultItem> {
+    let url = format!(
+        "https://hn.algolia.com/api/v1/search?query={}&hitsPerPage=5",
+        urlencoding::encode(q)
+    );
+    let Ok(resp) = http.get(&url).send().await else {
+        return Vec::new();
+    };
+    let Ok(json) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(hits) = json["hits"].as_array() else {
+        return Vec::new();
+    };
+    hits.iter()
+        .enumerate()
+        .filter_map(|(idx, h)| {
+            let title = h["title"].as_str()?.to_string();
+            let obj_id = h["objectID"].as_str().unwrap_or("");
+            let target_url = h["url"]
+                .as_str()
+                .filter(|u| u.starts_with("http"))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("https://news.ycombinator.com/item?id={obj_id}"));
+            let pts = h["points"].as_i64().unwrap_or(0);
+            let comments = h["num_comments"].as_i64().unwrap_or(0);
+            let (domain, crumb, fav_char) = extract_domain_and_crumb(&target_url);
+            Some(ResultItem {
+                id: format!("hn-{}", idx + 1),
+                url: target_url,
+                title,
+                snippet: highlight(
+                    &format!("Community discussion · {pts} points · {comments} comments on Hacker News."),
+                    q,
+                ),
+                site: domain.split('.').next().unwrap_or("HN").to_string(),
+                domain,
+                crumb,
+                fav_char,
+            })
+        })
+        .collect()
+}

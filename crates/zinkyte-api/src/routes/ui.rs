@@ -20,8 +20,8 @@ use tower_http::{
 };
 
 use super::search_live::{
-    check_bang, esc, eval_math, fetch_clean_url, fetch_ddg_html, fetch_suggest, fetch_wiki,
-    highlight, AiCard, ResultItem, Widget,
+    check_bang, esc, eval_math, fetch_clean_url, fetch_ddg_html, fetch_hn_algolia,
+    fetch_suggest, fetch_wiki, fetch_wiki_list, highlight, AiCard, ResultItem, Widget,
 };
 
 #[derive(Template)]
@@ -189,10 +189,24 @@ async fn search(State(http): State<reqwest::Client>, Query(p): Query<SearchQ>) -
             _ => q.clone(),
         };
 
-        let (mut results, wiki) = tokio::join!(
+        let (mut results, wiki, wiki_list, hn_list) = tokio::join!(
             fetch_ddg_html(&http, &effective_q),
-            fetch_wiki(&http, &q)
+            fetch_wiki(&http, &q),
+            fetch_wiki_list(&http, &q),
+            fetch_hn_algolia(&http, &q)
         );
+        if results.len() < 3 {
+            for item in wiki_list {
+                if !results.iter().any(|r| r.url == item.url) {
+                    results.push(item);
+                }
+            }
+            for item in hn_list {
+                if !results.iter().any(|r| r.url == item.url) {
+                    results.push(item);
+                }
+            }
+        }
 
         let mut ai: Option<AiCard> = None;
         let mut widget: Option<Widget> = None;
