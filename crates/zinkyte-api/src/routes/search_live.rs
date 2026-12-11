@@ -603,3 +603,135 @@ pub async fn fetch_hn_algolia(http: &reqwest::Client, q: &str) -> Vec<ResultItem
         })
         .collect()
 }
+
+pub fn api_base() -> String {
+    std::env::var("ZINKYTE_API_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+}
+
+pub async fn fetch_zinkyte_backend(
+    http: &reqwest::Client,
+    q: &str,
+    lens: &str,
+    page: u32,
+) -> Option<(Vec<ResultItem>, Option<AiCard>, Option<Widget>, u64)> {
+    let vertical = match lens {
+        "news" => "news",
+        "docs" => "code",
+        _ => "web",
+    };
+    let url = format!(
+        "{}/v1/search?q={}&summary=1&page={}&per_page=8&vertical={}",
+        api_base(),
+        urlencoding::encode(q),
+        page.max(1),
+        vertical
+    );
+    let Ok(resp) = http.get(&url).send().await else {
+        return None;
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+    let Ok(json) = resp.json::<Value>().await else {
+        return None;
+    };
+
+    let total_hits = json["total_hits"].as_u64().unwrap_or(0);
+    let mut items = Vec::new();
+    if let Some(hits) = json["hits"].as_array() {
+        for (idx, h) in hits.iter().enumerate() {
+            let Some(target_url) = h["url"].as_str() else {
+                continue;
+            };
+            let title = h["title"].as_str().unwrap_or(target_url).to_string();
+            let raw_snip = h["snippet"].as_str().unwrap_or("");
+            let id = h["url_hash"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("zk-{}", idx + 1));
+            let (domain, crumb, fav_char) = extract_domain_and_crumb(target_url);
+            let site = domain.split('.').next().unwrap_or("Zinkyte").to_string();
+            items.push(ResultItem {
+                id,
+                url: target_url.to_string(),
+                title,
+                snippet: highlight(raw_snip, q),
+                site,
+                domain,
+                crumb,
+                fav_char,
+            });
+        }
+    }
+
+    let ai = json["summary"]["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| AiCard {
+            answer: s.to_string(),
+            code: None,
+        });
+
+    let widget = json.get("widget").and_then(|w| {
+        if !w.is_object() {
+            return None;
+        }
+        let title = w["title"]
+            .as_str()
+            .or_else(|| w["kind"].as_str())
+            .unwrap_or("Instant Answer")
+            .to_string();
+        let sub = w["subtitle"]
+            .as_str()
+            .unwrap_or("Zinkyte Core")
+            .to_string();
+        let mut rows = Vec::new();
+        if let Some(res) = w["result"].as_str() {
+            rows.push(("Result", res.to_string()));
+        } else if let Some(val) = w["value"].as_str() {
+            rows.push(("Result", val.to_string()));
+        }
+        if let Some(expr) = w["expression"].as_str() {
+            rows.push(("Input", expr.to_string()));
+        }
+        if rows.is_empty() {
+            rows.push(("Source", "Zinkyte API".to_string()));
+        }
+        Some(Widget { title, sub, rows })
+    });
+
+    Some((items, ai, widget, total_hits))
+}
+
+pub async fn fetch_zinkyte_clean_view(
+    http: &reqwest::Client,
+    id: &str,
+) -> Option<(String, String, String)> {
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let url = format!("{}/v1/view/{}", api_base(), id);
+    let resp = http.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = resp.text().await.ok()?;
+    let lower = html.to_ascii_lowercase();
+    let title = if let (Some(a), Some(b)) = (lower.find("<title>"), lower.find("</title>")) {
+        strip_tags(&html[a + 7..b])
+    } else {
+        "Clean View".to_string()
+    };
+    let body = if let (Some(a), Some(b)) = (lower.find("<body>"), lower.rfind("</body>")) {
+        html[a + 6..b].to_string()
+    } else {
+        html
+    };
+    Some((title, "zinkyte-api".to_string(), body))
+}

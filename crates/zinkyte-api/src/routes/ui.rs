@@ -20,8 +20,8 @@ use tower_http::{
 };
 
 use super::search_live::{
-    check_bang, esc, eval_math, fetch_clean_url, fetch_ddg_html, fetch_hn_algolia,
-    fetch_suggest, fetch_wiki, fetch_wiki_list, highlight, AiCard, ResultItem, Widget,
+    api_base, check_bang, esc, eval_math, fetch_clean_url, fetch_suggest,
+    fetch_zinkyte_backend, fetch_zinkyte_clean_view, highlight, AiCard, ResultItem, Widget,
 };
 
 #[derive(Template)]
@@ -115,7 +115,7 @@ async fn opensearch(headers: HeaderMap) -> Response {
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("zinkyte-se.onrender.com");
+        .unwrap_or("zinkyte.zeaipc.in");
     let scheme = if host.starts_with("localhost") || host.starts_with("127.") {
         "http"
     } else {
@@ -178,131 +178,73 @@ async fn search(State(http): State<reqwest::Client>, Query(p): Query<SearchQ>) -
         let _ = tx.send(Ok(head_html)).await;
     }
 
-    // Chunk 2: Fetch live results + Wikipedia + instant math & stream tail
+    // Chunk 2: Query Zinkyte backend only (no external fallback)
     tokio::spawn(async move {
         let math_ans = eval_math(&q);
-        let effective_q = match lens.as_str() {
-            "docs" => format!("{q} documentation OR github"),
-            "indie" => format!("{q} reddit OR hackernews OR dev.to"),
-            "news" => format!("{q} latest news"),
-            "enterprise" => format!("{q} architecture specification"),
-            _ => q.clone(),
+        let backend = fetch_zinkyte_backend(&http, &q, &lens, page).await;
+
+        let (results, mut ai, mut widget, total_count) = match backend {
+            Some((hits, zk_ai, zk_widget, zk_total)) => (hits, zk_ai, zk_widget, zk_total as usize),
+            None => (
+                Vec::new(),
+                Some(AiCard {
+                    answer: "Server Shutdown: Zinkyte search backend is currently offline. Please try again when the server is running.".into(),
+                    code: None,
+                }),
+                Some(Widget {
+                    title: "Server Status".into(),
+                    sub: "Shutdown / Offline".into(),
+                    rows: vec![
+                        ("Backend", api_base()),
+                        ("Status", "Offline".into()),
+                    ],
+                }),
+                0,
+            ),
         };
 
-        let (mut results, wiki, wiki_list, hn_list) = tokio::join!(
-            fetch_ddg_html(&http, &effective_q),
-            fetch_wiki(&http, &q),
-            fetch_wiki_list(&http, &q),
-            fetch_hn_algolia(&http, &q)
-        );
-        if results.len() < 3 {
-            for item in wiki_list {
-                if !results.iter().any(|r| r.url == item.url) {
-                    results.push(item);
-                }
-            }
-            for item in hn_list {
-                if !results.iter().any(|r| r.url == item.url) {
-                    results.push(item);
-                }
-            }
-        }
-
-        let mut ai: Option<AiCard> = None;
-        let mut widget: Option<Widget> = None;
-
         if let Some(ans) = math_ans {
-            ai = Some(AiCard {
-                answer: format!("{q} = {ans}"),
-                code: None,
-            });
-            widget = Some(Widget {
-                title: "Zinkyte Instant Calc".into(),
-                sub: "0ms Local Evaluator".into(),
-                rows: vec![
-                    ("Expression", q.clone()),
-                    ("Result", ans),
-                    ("Mode", "Exact Precision".into()),
-                ],
-            });
-        } else if let Some((w_title, w_extract, w_url, w_src)) = wiki {
-            let short_extract: String = w_extract.chars().take(360).collect();
-            let trimmed = if w_extract.chars().count() > 360 {
-                format!("{short_extract}…")
-            } else {
-                short_extract
-            };
-            ai = Some(AiCard {
-                answer: trimmed,
-                code: None,
-            });
-            widget = Some(Widget {
-                title: w_title.clone(),
-                sub: w_src.to_string(),
-                rows: vec![
-                    ("Topic", w_title.clone()),
-                    ("Lens", lens.clone()),
-                    ("Trackers", "0 Blocked".into()),
-                ],
-            });
-            if !results.iter().any(|r| r.domain.contains("wikipedia.org")) {
-                results.insert(
-                    0,
-                    ResultItem {
-                        id: "wiki-top".into(),
-                        url: w_url,
-                        title: format!("{w_title} — {w_src}"),
-                        snippet: highlight(&w_extract.chars().take(200).collect::<String>(), &q),
-                        site: w_src.into(),
-                        domain: "wikipedia.org".into(),
-                        crumb: "https://wikipedia.org › wiki".into(),
-                        fav_char: "W".into(),
-                    },
-                );
-            }
-        }
-
-        if results.is_empty() {
-            let fallback = curated_fallback(&q, &lens);
-            results = fallback.0;
             if ai.is_none() {
-                ai = fallback.1;
+                ai = Some(AiCard {
+                    answer: format!("{q} = {ans}"),
+                    code: None,
+                });
             }
             if widget.is_none() {
-                widget = fallback.2;
+                widget = Some(Widget {
+                    title: "Zinkyte Instant Calc".into(),
+                    sub: "0ms Local Evaluator".into(),
+                    rows: vec![
+                        ("Expression", q.clone()),
+                        ("Result", ans),
+                        ("Mode", "Exact Precision".into()),
+                    ],
+                });
             }
-        } else if widget.is_none() {
+        } else if !results.is_empty() && widget.is_none() {
             widget = Some(Widget {
                 title: "Zinkyte Telemetry".into(),
                 sub: "Ziktiyine Stream".into(),
                 rows: vec![
                     ("Lens", lens.clone()),
                     ("Trackers", "0 Blocked".into()),
-                    ("Engine", "Ziktiyine + Rust".into()),
+                    ("Engine", "Zinkyte + Rust".into()),
                 ],
             });
         }
 
         let total_n = results.len();
-        let per_page = 8usize;
-        let start = ((page as usize) - 1) * per_page;
-        let paged_results = if start < total_n {
-            results.into_iter().skip(start).take(per_page).collect()
-        } else {
-            Vec::new()
-        };
-
         let took = format!("{:.3}", t0.elapsed().as_secs_f32());
         let tail = ResultsTailT {
             q_enc,
             lens,
             page,
-            total: format!("{}", (total_n * 140).max(12)),
+            total: format!("{}", total_count.max(total_n)),
             took,
-            hidden: 18,
+            hidden: 0,
             ai,
             widget,
-            results: paged_results,
+            results,
         };
         if let Ok(tail_html) = tail.render() {
             let _ = tx.send(Ok(tail_html)).await;
@@ -322,6 +264,7 @@ async fn search(State(http): State<reqwest::Client>, Query(p): Query<SearchQ>) -
     resp
 }
 
+#[allow(dead_code)]
 fn curated_fallback(q: &str, lens: &str) -> (Vec<ResultItem>, Option<AiCard>, Option<Widget>) {
     let ql = q.to_lowercase();
     if ql.contains("rust") || ql.contains("axum") {
@@ -415,6 +358,15 @@ fn curated_fallback(q: &str, lens: &str) -> (Vec<ResultItem>, Option<AiCard>, Op
 }
 
 async fn clean(State(http): State<reqwest::Client>, Query(c): Query<CleanQ>) -> Response {
+    if let Some(id) = c.id.as_deref() {
+        if let Some((title, domain, body_html)) = fetch_zinkyte_clean_view(&http, id).await {
+            return render_html(CleanT {
+                title,
+                domain,
+                body_html,
+            });
+        }
+    }
     let id = c.id.as_deref().unwrap_or("");
     let builtin = match id {
         "rust-async" => Some((
@@ -517,7 +469,7 @@ async fn zinkyte_bot_page() -> Response {
 </ul>
 <h3>Set Zinkyte as Default Search Engine</h3>
 <p>Apne browser (Chrome, Brave, Edge, Firefox) ki Search Engine settings mein yeh URL add karein:</p>
-<pre><code>https://zinkyte-se.onrender.com/search?q=%s</code></pre>
+<pre><code>https://zinkyte.zeaipc.in/search?q=%s</code></pre>
 "#
         .into(),
     })
