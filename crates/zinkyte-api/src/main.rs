@@ -8,7 +8,7 @@ async fn main() {
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
+        .unwrap_or(7860);
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_millis(2600))
