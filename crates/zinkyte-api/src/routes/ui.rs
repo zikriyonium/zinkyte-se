@@ -20,8 +20,9 @@ use tower_http::{
 };
 
 use super::search_live::{
-    api_base, check_bang, esc, eval_math, fetch_clean_url, fetch_suggest,
-    fetch_zinkyte_backend, fetch_zinkyte_clean_view, highlight, AiCard, ResultItem, Widget,
+    api_base, check_bang, esc, eval_math, fetch_clean_url, fetch_ddg_html, fetch_hn_algolia,
+    fetch_suggest, fetch_wiki, fetch_zinkyte_backend, fetch_zinkyte_clean_view, highlight,
+    AiCard, ResultItem, Widget,
 };
 
 #[derive(Template)]
@@ -183,8 +184,16 @@ async fn search(State(http): State<reqwest::Client>, Query(p): Query<SearchQ>) -
         let math_ans = eval_math(&q);
         let backend = fetch_zinkyte_backend(&http, &q, &lens, page).await;
 
-        let (results, mut ai, mut widget, total_count) = match backend {
-            Some((hits, zk_ai, zk_widget, zk_total)) => (hits, zk_ai, zk_widget, zk_total as usize),
+        let backend_online = backend.is_some();
+        let (mut results, mut ai, mut widget, total_count) = match backend {
+            Some((hits, zk_ai, zk_widget, zk_total)) => {
+                let matched: Vec<ResultItem> = hits
+                    .into_iter()
+                    .filter(|h| is_relevant_hit(h, &q))
+                    .collect();
+                let count = if matched.is_empty() { 0 } else { zk_total as usize };
+                (matched, zk_ai, zk_widget, count)
+            }
             None => (
                 Vec::new(),
                 Some(AiCard {
@@ -202,6 +211,53 @@ async fn search(State(http): State<reqwest::Client>, Query(p): Query<SearchQ>) -
                 0,
             ),
         };
+
+        if backend_online && results.len() < 5 {
+            let need_hn = lens == "indie" || lens == "docs";
+            let (ddg, wiki, hn) = tokio::join!(
+                fetch_ddg_html(&http, &q),
+                fetch_wiki(&http, &q),
+                async {
+                    if need_hn {
+                        fetch_hn_algolia(&http, &q).await
+                    } else {
+                        Vec::new()
+                    }
+                }
+            );
+
+            let mut seen: std::collections::HashSet<String> =
+                results.iter().map(|r| r.url.clone()).collect();
+            for item in ddg.into_iter().chain(hn.into_iter()) {
+                if seen.insert(item.url.clone()) {
+                    results.push(item);
+                }
+                if results.len() >= 12 {
+                    break;
+                }
+            }
+
+            if let Some((w_title, w_extract, w_url, w_source)) = wiki {
+                if ai.is_none() {
+                    ai = Some(AiCard {
+                        answer: format!("{w_title} — {w_extract}"),
+                        code: None,
+                    });
+                }
+                if seen.insert(w_url.clone()) && results.len() < 12 {
+                    results.push(ResultItem {
+                        id: "wiki-summary".into(),
+                        url: w_url,
+                        title: format!("{w_title} — {w_source}"),
+                        snippet: highlight(&w_extract.chars().take(220).collect::<String>(), &q),
+                        site: w_source.into(),
+                        domain: "wikipedia.org".into(),
+                        crumb: "https://wikipedia.org › wiki".into(),
+                        fav_char: "W".into(),
+                    });
+                }
+            }
+        }
 
         if let Some(ans) = math_ans {
             if ai.is_none() {
@@ -521,4 +577,22 @@ pub fn router(http: reqwest::Client) -> Router {
         .layer(hdr("referrer-policy", "no-referrer"))
         .layer(hdr("x-content-type-options", "nosniff"))
         .layer(hdr("x-frame-options", "DENY"))
+}
+
+fn is_relevant_hit(item: &ResultItem, q: &str) -> bool {
+    let terms: Vec<String> = q
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| w.chars().count() >= 2)
+        .collect();
+    if terms.is_empty() {
+        return true;
+    }
+    let hay = format!(
+        "{} {} {}",
+        item.title.to_lowercase(),
+        item.url.to_lowercase(),
+        item.snippet.to_lowercase()
+    );
+    terms.iter().any(|t| hay.contains(t))
 }
